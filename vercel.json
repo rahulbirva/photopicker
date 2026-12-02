@@ -1,0 +1,10 @@
+{
+  "functions": {
+    "api/match.js": {
+      "includeFiles": "data/{meta.json,faces.bin}"
+    }
+  },
+  "rewrites": [
+    { "source": "/((?!api/).*)", "destination": "/index.html" }
+  ]
+}

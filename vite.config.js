@@ -1,0 +1,149 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { defineConfig, loadEnv } from 'vite';
+import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
+import { handleMatchRequest } from './lib/matcher.js';
+
+const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const EMPTY_META = { dim: 1024, photos: [] };
+
+function readFaceIndexFromDisk() {
+  const dataDir = path.resolve(process.cwd(), 'data');
+  const metaPath = path.join(dataDir, 'meta.json');
+  const binPath = path.join(dataDir, 'faces.bin');
+
+  let meta = EMPTY_META;
+  let embeddings = new Int8Array(0);
+
+  try {
+    if (fs.existsSync(metaPath)) {
+      const rawMeta = fs.readFileSync(metaPath, 'utf8').trim();
+      if (rawMeta) {
+        const parsed = JSON.parse(rawMeta);
+        if (parsed && typeof parsed.dim === 'number' && Array.isArray(parsed.photos)) {
+          meta = parsed;
+        }
+      }
+    }
+
+    if (fs.existsSync(binPath)) {
+      const buf = fs.readFileSync(binPath);
+      embeddings = new Int8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    }
+  } catch (err) {
+    console.error('[vite-dev /api/match] Failed to read binary face index:', err);
+    meta = EMPTY_META;
+    embeddings = new Int8Array(0);
+  }
+
+  return { meta, embeddings };
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let totalBytes = 0;
+
+    req.on('data', (chunk) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_BODY_BYTES) {
+        reject(new Error('PAYLOAD_TOO_LARGE'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        resolve(null);
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new Error('INVALID_JSON'));
+      }
+    });
+
+    req.on('error', (err) => reject(err));
+  });
+}
+
+function matchApiDevPlugin(env) {
+  return {
+    name: 'local-api-match-middleware',
+    configureServer(server) {
+      server.middlewares.use('/api/match', async (req, res, next) => {
+        const reqPath = (req.url || '').split('?')[0];
+        if (reqPath !== '' && reqPath !== '/') {
+          return next();
+        }
+
+        const sendJson = (status, payload) => {
+          res.statusCode = status;
+          res.setHeader('Content-Type', 'application/json');
+          res.setHeader('Cache-Control', 'no-store');
+          res.end(JSON.stringify(payload));
+        };
+
+        if (req.method !== 'POST') {
+          const { status, payload } = handleMatchRequest({
+            method: req.method,
+            body: null,
+            meta: EMPTY_META,
+            embeddings: new Int8Array(0),
+            threshold: Number(env.MATCH_THRESHOLD || process.env.MATCH_THRESHOLD) || 0.55,
+          });
+          return sendJson(status, payload);
+        }
+
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch (err) {
+          if (err.message === 'PAYLOAD_TOO_LARGE') {
+            return sendJson(413, { error: 'Request payload too large' });
+          }
+          return sendJson(400, { error: 'Malformed JSON body' });
+        }
+
+        const threshold = Number(env.MATCH_THRESHOLD || process.env.MATCH_THRESHOLD) || 0.55;
+        const { meta, embeddings } = readFaceIndexFromDisk();
+
+        const { status, payload } = handleMatchRequest({
+          method: req.method,
+          body,
+          meta,
+          embeddings,
+          threshold,
+        });
+
+        return sendJson(status, payload);
+      });
+    },
+  };
+}
+
+const ALLOWED_NGROK_HOSTS = [
+  '.ngrok-free.dev',
+  '.ngrok-free.app',
+  '.ngrok.io',
+  '.ngrok.app',
+];
+
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, process.cwd(), '');
+
+  return {
+    plugins: [react(), tailwindcss(), matchApiDevPlugin(env)],
+    server: {
+      allowedHosts: ALLOWED_NGROK_HOSTS,
+    },
+    preview: {
+      allowedHosts: ALLOWED_NGROK_HOSTS,
+    },
+  };
+});
