@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { handleMatchRequest } from '../lib/matcher.js';
 
-const EMPTY_META = { dim: 1024, photos: [] };
+const EMPTY_META = { dim: 128, photos: [] };
 let cachedIndex = null;
 
 function loadFaceIndex() {
@@ -54,7 +54,7 @@ export default async function handler(req, res) {
     }
   }
 
-  const matchThreshold = Number(process.env.MATCH_THRESHOLD) || 0.55;
+  const matchThreshold = Number(process.env.MATCH_THRESHOLD) || 0.95;
   const { meta, embeddings } = loadFaceIndex();
 
   const { status, payload } = handleMatchRequest({

@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Human } from '@vladmandic/human';
 import {
   AlertTriangle,
   Camera,
@@ -17,7 +16,11 @@ import {
   Square,
   Upload,
 } from 'lucide-react';
-import { getHumanConfig } from '../lib/humanConfig.js';
+import {
+  FACE_EMBEDDING_DIM,
+  detectFacesWithDescriptors,
+  loadFaceEngine,
+} from '../lib/faceEngine.js';
 import {
   concatInt8Chunks,
   quantizeEmbedding,
@@ -25,8 +28,8 @@ import {
 } from '../../lib/matcher.js';
 
 const MAX_EDGE_PX = 1600;
-const MIN_FACE_BOX_PX = 40;
-const DEFAULT_DIM = 1024;
+const MIN_FACE_BOX_PX = 24;
+const DEFAULT_DIM = FACE_EMBEDDING_DIM;
 const IMAGE_EXT_REGEX = /\.(jpe?g|png|webp|gif|bmp|avif|tiff?|heic|heif)$/i;
 
 function isImageFile(file) {
@@ -46,15 +49,87 @@ function normalizeRelPath(p) {
     .trim();
 }
 
-function getLocalPathCandidates(file) {
-  const fullRelPath = normalizeRelPath(file.webkitRelativePath || file.name);
+function getLocalPathCandidates(entry) {
+  const fileName = entry.name || entry.file?.name || '';
+  if (entry.isServerEntry) {
+    const primaryRelPath = normalizeRelPath(entry.relPath || fileName);
+    const secondaryRelPath = entry.rootFolderName
+      ? normalizeRelPath(`${entry.rootFolderName}/${primaryRelPath}`)
+      : primaryRelPath;
+    return {
+      primaryRelPath,
+      secondaryRelPath,
+      fileName,
+    };
+  }
+
+  const fullRelPath = normalizeRelPath(
+    entry.relPath || entry.file?.webkitRelativePath || fileName
+  );
   const slashIdx = fullRelPath.indexOf('/');
   const strippedRelPath = slashIdx >= 0 ? fullRelPath.slice(slashIdx + 1) : fullRelPath;
   return {
-    strippedRelPath,
-    fullRelPath,
-    fileName: file.name,
+    primaryRelPath: strippedRelPath,
+    secondaryRelPath: fullRelPath,
+    fileName,
   };
+}
+
+async function readAllDirectoryEntries(dirReader) {
+  const all = [];
+  while (true) {
+    const batch = await new Promise((resolve, reject) => {
+      dirReader.readEntries(resolve, reject);
+    });
+    if (!batch || batch.length === 0) break;
+    all.push(...batch);
+  }
+  return all;
+}
+
+async function collectDroppedEntry(entry, prefix = '') {
+  if (entry.isFile) {
+    const file = await new Promise((resolve, reject) => {
+      entry.file(resolve, reject);
+    });
+    const relPath = prefix ? `${prefix}/${file.name}` : file.name;
+    return [{ file, relPath }];
+  }
+
+  if (entry.isDirectory) {
+    const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const reader = entry.createReader();
+    const children = await readAllDirectoryEntries(reader);
+    const collected = [];
+    for (const child of children) {
+      const sub = await collectDroppedEntry(child, nextPrefix);
+      collected.push(...sub);
+    }
+    return collected;
+  }
+
+  return [];
+}
+
+async function collectDroppedItems(dataTransfer) {
+  const items = Array.from(dataTransfer?.items || []);
+  const entries = items
+    .map((item) => (typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null))
+    .filter(Boolean);
+
+  if (entries.length > 0) {
+    const collected = [];
+    for (const entry of entries) {
+      const sub = await collectDroppedEntry(entry, '');
+      collected.push(...sub);
+    }
+    return collected;
+  }
+
+  return Array.from(dataTransfer?.files || []).map((file) => ({
+    file,
+    relPath: file.webkitRelativePath || file.name,
+  }));
 }
 
 function formatDuration(ms) {
@@ -104,10 +179,16 @@ function validateBinaryPair(meta, binBytes) {
     );
   }
 
+  if (meta.dim !== FACE_EMBEDDING_DIM) {
+    throw new Error(
+      `This index uses ${meta.dim}-D embeddings from an older model. Re-index with the upgraded ResNet-34 engine (${FACE_EMBEDDING_DIM}-D).`
+    );
+  }
+
   return expectedFaces;
 }
 
-async function detectImageOnCanvas(human, source, reusableCanvas) {
+async function detectImageOnCanvas(source, reusableCanvas) {
   const bitmap = await createImageBitmap(source);
   try {
     const srcW = bitmap.width;
@@ -129,7 +210,10 @@ async function detectImageOnCanvas(human, source, reusableCanvas) {
     bitmap.close();
   }
 
-  return human.detect(reusableCanvas);
+  return detectFacesWithDescriptors(reusableCanvas, {
+    minConfidence: 0.35,
+    maxResults: 50,
+  });
 }
 
 function DriveThumbCard({ id, score, label }) {
@@ -176,13 +260,13 @@ function DriveThumbCard({ id, score, label }) {
 export default function Indexer() {
   const [activeTab, setActiveTab] = useState('indexer');
 
-  // Shared Human instance (enableAntispoof: false for batch + calibration)
-  const humanRef = useRef(null);
+  // Shared ResNet-34 face engine canvas & status
   const reusableCanvasRef = useRef(null);
-  const [humanStatus, setHumanStatus] = useState('IDLE');
+  const [engineStatus, setEngineStatus] = useState('IDLE');
 
   // Tab A: Drive manifest
   const folderInputRef = useRef(null);
+  const filesInputRef = useRef(null);
   const [driveEntries, setDriveEntries] = useState([]);
   const [driveDuplicateCount, setDriveDuplicateCount] = useState(0);
   const [driveError, setDriveError] = useState('');
@@ -199,6 +283,10 @@ export default function Indexer() {
   const [missingDriveNames, setMissingDriveNames] = useState([]);
   const [showUnmatchedLocal, setShowUnmatchedLocal] = useState(false);
   const [showMissingDrive, setShowMissingDrive] = useState(false);
+  const [folderNotice, setFolderNotice] = useState('');
+  const [folderBusy, setFolderBusy] = useState(false);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [localFolderPath, setLocalFolderPath] = useState('/home/rahul/Downloads/event-photos');
 
   // Tab A: Int8 binary storage refs (keeps RAM low across 10k+ photos)
   const metaDimRef = useRef(DEFAULT_DIM);
@@ -230,7 +318,7 @@ export default function Indexer() {
   const [calBinFile, setCalBinFile] = useState(null);
   const [calUploadedIndex, setCalUploadedIndex] = useState(null); // { meta, embeddings, faceCount }
   const [calibratorError, setCalibratorError] = useState('');
-  const [threshold, setThreshold] = useState(0.55);
+  const [threshold, setThreshold] = useState(0.95);
   const [scoredPhotos, setScoredPhotos] = useState([]);
   const [testSelfiePreview, setTestSelfiePreview] = useState('');
   const [testBusy, setTestBusy] = useState(false);
@@ -243,7 +331,9 @@ export default function Indexer() {
     const input = folderInputRef.current;
     if (input) {
       input.webkitdirectory = true;
+      input.directory = true;
       input.setAttribute('webkitdirectory', '');
+      input.setAttribute('directory', '');
     }
   }, [activeTab]);
 
@@ -274,18 +364,8 @@ export default function Indexer() {
     }
   }, [activeTab, stopCalibratorWebcam]);
 
-  async function ensureHumanReady() {
-    if (humanRef.current) {
-      return humanRef.current;
-    }
-    setHumanStatus('LOADING MODELS');
-    const human = new Human(getHumanConfig({ enableAntispoof: false }));
-    await human.load();
-    setHumanStatus('WARMING UP WEBGL');
-    await human.warmup();
-    humanRef.current = human;
-    setHumanStatus('READY');
-    return human;
+  async function ensureEngineReady() {
+    return loadFaceEngine((stage) => setEngineStatus(stage));
   }
 
   function getReusableCanvas() {
@@ -448,32 +528,51 @@ export default function Indexer() {
     }
   }
 
-  function handleFolderSelect(e) {
-    const fileList = Array.from(e.target.files || []);
-    if (fileList.length === 0) return;
+  function processLocalEntries(entries) {
+    if (!entries || entries.length === 0) {
+      setFolderNotice(
+        'No files were returned. Check the folder path or try "Choose Image Files".'
+      );
+      return;
+    }
 
-    const imageFiles = fileList.filter(isImageFile);
+    const imageEntries = entries.filter((entry) =>
+      entry.isServerEntry ? IMAGE_EXT_REGEX.test(entry.name || '') : isImageFile(entry.file)
+    );
+    if (imageEntries.length === 0) {
+      setFolderNotice(
+        `Selected ${entries.length} file(s), but none were recognized as supported images (JPG, PNG, WebP, etc.).`
+      );
+      return;
+    }
+
+    setFolderNotice('');
     const matched = [];
     const unmatchedLocal = [];
     const matchedDriveIds = new Set();
 
-    for (const file of imageFiles) {
-      const { strippedRelPath, fullRelPath, fileName } = getLocalPathCandidates(file);
+    for (const entry of imageEntries) {
+      const { primaryRelPath, secondaryRelPath, fileName } = getLocalPathCandidates(entry);
       const id =
-        driveLookup.exactPathMap.get(strippedRelPath) ??
-        driveLookup.lowerPathMap.get(strippedRelPath.toLowerCase()) ??
-        driveLookup.exactPathMap.get(fullRelPath) ??
-        driveLookup.lowerPathMap.get(fullRelPath.toLowerCase()) ??
+        driveLookup.exactPathMap.get(primaryRelPath) ??
+        driveLookup.lowerPathMap.get(primaryRelPath.toLowerCase()) ??
+        driveLookup.exactPathMap.get(secondaryRelPath) ??
+        driveLookup.lowerPathMap.get(secondaryRelPath.toLowerCase()) ??
         driveLookup.uniqueExactNameMap.get(fileName) ??
         driveLookup.uniqueLowerNameMap.get(fileName.toLowerCase()) ??
         driveLookup.legacyExactNameMap.get(fileName) ??
         driveLookup.legacyLowerNameMap.get(fileName.toLowerCase());
 
       if (id) {
-        matched.push({ file, id });
+        matched.push({
+          file: entry.file || null,
+          devServerRelPath: entry.isServerEntry ? entry.relPath : null,
+          name: fileName,
+          id,
+        });
         matchedDriveIds.add(id);
       } else {
-        unmatchedLocal.push(strippedRelPath || fullRelPath || fileName);
+        unmatchedLocal.push(primaryRelPath || secondaryRelPath || fileName);
       }
     }
 
@@ -495,6 +594,70 @@ export default function Indexer() {
     setSkippedFiles([]);
     setBinBytesCount(0);
     setProcessError('');
+  }
+
+  async function handleLoadLocalPath(e) {
+    if (e) e.preventDefault();
+    const dirPath = localFolderPath.trim();
+    if (driveEntries.length === 0 || !dirPath || folderBusy) return;
+
+    setFolderBusy(true);
+    setFolderNotice('');
+    try {
+      const res = await fetch('/__dev-local-index/scan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dirPath }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setFolderNotice(data.error || 'Could not scan local folder path.');
+        return;
+      }
+
+      const files = Array.isArray(data.files) ? data.files : [];
+      processLocalEntries(
+        files.map((f) => ({
+          name: f.name,
+          relPath: f.relPath,
+          rootFolderName: data.folderName || '',
+          isServerEntry: true,
+        }))
+      );
+    } catch (err) {
+      setFolderNotice(err?.message || 'Failed to reach local dev folder scanner.');
+    } finally {
+      setFolderBusy(false);
+    }
+  }
+
+  function handleFileInputChange(e) {
+    const fileList = Array.from(e.target.files || []);
+    // Reset input value so re-selecting the same folder or files triggers onChange
+    e.target.value = '';
+    processLocalEntries(
+      fileList.map((file) => ({
+        file,
+        relPath: file.webkitRelativePath || file.name,
+      }))
+    );
+  }
+
+  async function handleDrop(e) {
+    e.preventDefault();
+    setIsDragOver(false);
+    if (driveEntries.length === 0) return;
+
+    setFolderBusy(true);
+    setFolderNotice('');
+    try {
+      const items = await collectDroppedItems(e.dataTransfer);
+      processLocalEntries(items);
+    } catch (err) {
+      setFolderNotice(err?.message || 'Could not read dropped files or folder.');
+    } finally {
+      setFolderBusy(false);
+    }
   }
 
   async function waitIfPaused() {
@@ -543,9 +706,8 @@ export default function Indexer() {
       setBinBytesCount(0);
     }
 
-    let human;
     try {
-      human = await ensureHumanReady();
+      await ensureEngineReady();
     } catch (err) {
       setProcessError(`Failed to initialize AI models: ${err.message}`);
       setRunState('idle');
@@ -567,25 +729,36 @@ export default function Indexer() {
       await waitIfPaused();
       if (cancelledRef.current) break;
 
-      const { file, id } = filesToIndex[i];
-      setCurrentFilename(file.name);
+      const { file, devServerRelPath, name, id } = filesToIndex[i];
+      const displayName = name || file?.name || id;
+      setCurrentFilename(displayName);
 
       try {
-        const result = await detectImageOnCanvas(human, file, canvas);
-        const rawFaces = Array.isArray(result?.face) ? result.face : [];
+        let source = file;
+        if (!source && devServerRelPath) {
+          const resp = await fetch(
+            `/__dev-local-index/file?rel=${encodeURIComponent(devServerRelPath)}`
+          );
+          if (!resp.ok) {
+            throw new Error(`HTTP ${resp.status}`);
+          }
+          source = await resp.blob();
+        }
+        const detections = await detectImageOnCanvas(source, canvas);
+        const rawFaces = Array.isArray(detections) ? detections : [];
 
         const quantizedFaces = [];
         for (let j = 0; j < rawFaces.length; j++) {
-          const f = rawFaces[j];
-          const box = f?.box;
+          const det = rawFaces[j];
+          const box = det?.detection?.box;
           const hasValidBox =
-            Array.isArray(box) &&
-            box.length >= 4 &&
-            box[2] >= MIN_FACE_BOX_PX &&
-            box[3] >= MIN_FACE_BOX_PX;
+            box &&
+            box.width >= MIN_FACE_BOX_PX &&
+            box.height >= MIN_FACE_BOX_PX;
+          const descriptor = det?.descriptor;
 
-          if (hasValidBox && f.embedding && f.embedding.length > 0) {
-            const q = quantizeEmbedding(f.embedding);
+          if (hasValidBox && descriptor && descriptor.length === FACE_EMBEDDING_DIM) {
+            const q = quantizeEmbedding(descriptor);
             if (q) {
               if (runningFaces === 0 && !resumedIndex) {
                 metaDimRef.current = q.length;
@@ -616,7 +789,7 @@ export default function Indexer() {
           runningZeroFaces += 1;
         }
       } catch (err) {
-        const msg = `${file.name} (${err?.message || 'decode failed'})`;
+        const msg = `${displayName} (${err?.message || 'decode failed'})`;
         localSkipped.push(msg);
         console.warn(`[Indexer] Skipped unsupported/unreadable file ${msg}`);
       }
@@ -757,25 +930,34 @@ export default function Indexer() {
     setTestSelfiePreview(previewUrl);
 
     try {
-      const human = await ensureHumanReady();
+      await ensureEngineReady();
       const canvas = getReusableCanvas();
-      const res = await detectImageOnCanvas(human, source, canvas);
-      const faces = Array.isArray(res?.face) ? res.face : [];
-      if (faces.length === 0) {
+      const detections = await detectImageOnCanvas(source, canvas);
+      const validFaces = (Array.isArray(detections) ? detections : []).filter(
+        (d) => d?.descriptor && d.descriptor.length === FACE_EMBEDDING_DIM
+      );
+      if (validFaces.length === 0) {
         setCalibratorError('No face detected in test selfie.');
         setScoredPhotos([]);
         return;
       }
-      if (!faces[0].embedding || faces[0].embedding.length === 0) {
-        setCalibratorError('Could not extract embedding from test selfie.');
-        setScoredPhotos([]);
-        return;
+
+      let bestFace = validFaces[0];
+      let bestArea =
+        (bestFace.detection?.box?.width || 0) * (bestFace.detection?.box?.height || 0);
+      for (let i = 1; i < validFaces.length; i++) {
+        const box = validFaces[i].detection?.box;
+        const area = (box?.width || 0) * (box?.height || 0);
+        if (area > bestArea) {
+          bestArea = area;
+          bestFace = validFaces[i];
+        }
       }
 
       const scored = scoreAllPhotosBinary(
         activeCalibratorIndex.meta,
         activeCalibratorIndex.embeddings,
-        Array.from(faces[0].embedding)
+        Array.from(bestFace.descriptor)
       );
       setScoredPhotos(scored);
     } catch (err) {
@@ -877,7 +1059,7 @@ export default function Indexer() {
           </div>
 
           <span className="font-mono text-[11px] uppercase px-2.5 py-1 bg-[#111113] border border-[#27272A] rounded-xs text-[#A1A1AA]">
-            HUMAN: {humanStatus}
+            ENGINE: {engineStatus}
           </span>
         </header>
 
@@ -1031,8 +1213,21 @@ export default function Indexer() {
               )}
             </section>
 
-            {/* Step 2: Select local photos folder */}
-            <section className="bg-[#111113] border border-[#27272A] rounded p-5 space-y-4">
+            {/* Step 2: Select local photos folder or files */}
+            <section
+              onDragOver={(e) => {
+                if (driveEntries.length === 0) return;
+                e.preventDefault();
+                if (!isDragOver) setIsDragOver(true);
+              }}
+              onDragLeave={() => setIsDragOver(false)}
+              onDrop={handleDrop}
+              className={`bg-[#111113] border rounded p-5 space-y-4 transition-colors ${
+                isDragOver && driveEntries.length > 0
+                  ? 'border-[#F59E0B] bg-[#18181B]'
+                  : 'border-[#27272A]'
+              }`}
+            >
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <p className="font-mono text-[11px] uppercase tracking-widest text-[#F59E0B]">
@@ -1040,30 +1235,98 @@ export default function Indexer() {
                   </p>
                   <h2 className="text-base font-semibold">Select Local Photos Folder</h2>
                   <p className="text-xs text-[#A1A1AA] mt-1">
-                    Select the matching local folder containing your event images. Processing runs
-                    100% locally in Int8 binary memory.
+                    Select your event folder, pick image files directly, or drag &amp; drop a
+                    folder/files here. Processing runs 100% locally in Int8 binary memory.
                   </p>
                 </div>
 
-                <label
-                  className={`min-h-[44px] px-4 border rounded-sm font-mono text-xs uppercase tracking-wider flex items-center gap-2 ${
-                    driveEntries.length === 0
-                      ? 'bg-[#18181B] border-[#27272A] text-[#52525B] cursor-not-allowed'
-                      : 'bg-[#18181B] hover:bg-[#27272A] border-[#27272A] text-[#FAFAFA] cursor-pointer'
-                  }`}
-                >
-                  <FolderOpen className="w-4 h-4 text-[#F59E0B]" />
-                  <span>Choose Photo Folder</span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={driveEntries.length === 0 || folderBusy}
+                    onClick={() => folderInputRef.current?.click()}
+                    className={`min-h-[44px] px-4 border rounded-sm font-mono text-xs uppercase tracking-wider flex items-center gap-2 ${
+                      driveEntries.length === 0 || folderBusy
+                        ? 'bg-[#18181B] border-[#27272A] text-[#52525B] cursor-not-allowed'
+                        : 'bg-[#18181B] hover:bg-[#27272A] border-[#27272A] text-[#FAFAFA] cursor-pointer'
+                    }`}
+                  >
+                    <FolderOpen className="w-4 h-4 text-[#F59E0B]" />
+                    <span>Choose Photo Folder</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={driveEntries.length === 0 || folderBusy}
+                    onClick={() => filesInputRef.current?.click()}
+                    className={`min-h-[44px] px-4 border rounded-sm font-mono text-xs uppercase tracking-wider flex items-center gap-2 ${
+                      driveEntries.length === 0 || folderBusy
+                        ? 'bg-[#18181B] border-[#27272A] text-[#52525B] cursor-not-allowed'
+                        : 'bg-[#18181B] hover:bg-[#27272A] border-[#27272A] text-[#FAFAFA] cursor-pointer'
+                    }`}
+                  >
+                    <Upload className="w-4 h-4 text-[#F59E0B]" />
+                    <span>Choose Image Files</span>
+                  </button>
+
                   <input
                     ref={folderInputRef}
                     type="file"
                     multiple
                     disabled={driveEntries.length === 0}
-                    onChange={handleFolderSelect}
+                    onChange={handleFileInputChange}
                     className="sr-only"
                   />
-                </label>
+                  <input
+                    ref={filesInputRef}
+                    type="file"
+                    multiple
+                    accept="image/*"
+                    disabled={driveEntries.length === 0}
+                    onChange={handleFileInputChange}
+                    className="sr-only"
+                  />
+                </div>
               </div>
+
+              <form onSubmit={handleLoadLocalPath} className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  value={localFolderPath}
+                  onChange={(e) => setLocalFolderPath(e.target.value)}
+                  disabled={driveEntries.length === 0 || folderBusy}
+                  placeholder="/home/rahul/Downloads/event-photos"
+                  aria-label="Local photo folder path"
+                  className="flex-1 min-h-[44px] px-3 bg-[#18181B] border border-[#27272A] rounded-sm font-mono text-xs text-[#FAFAFA] placeholder:text-[#52525B] disabled:opacity-50"
+                />
+                <button
+                  type="submit"
+                  disabled={driveEntries.length === 0 || folderBusy || !localFolderPath.trim()}
+                  className="min-h-[44px] px-4 bg-[#F59E0B] hover:bg-[#D97706] disabled:bg-[#27272A] disabled:text-[#71717A] text-[#09090B] font-semibold font-mono text-xs uppercase tracking-wider rounded-sm flex items-center justify-center gap-2 cursor-pointer disabled:cursor-not-allowed shrink-0"
+                >
+                  <FolderOpen className="w-4 h-4" />
+                  <span>{folderBusy ? 'Scanning...' : 'Load Folder Path'}</span>
+                </button>
+              </form>
+
+              {driveEntries.length > 0 && (
+                <p className="font-mono text-[11px] text-[#71717A]">
+                  Recommended on Linux: click <strong>Load Folder Path</strong> above to read
+                  directly from disk (bypasses browser file-dialog limits on 4,177 photos).
+                </p>
+              )}
+
+              {folderBusy && (
+                <div className="bg-[#18181B] border border-[#27272A] text-[#F59E0B] text-xs px-3 py-2 rounded-sm font-mono">
+                  Scanning local folder...
+                </div>
+              )}
+
+              {folderNotice && (
+                <div className="bg-[#18181B] border border-[#F59E0B]/40 text-[#F59E0B] text-xs px-3 py-2 rounded-sm font-mono">
+                  {folderNotice}
+                </div>
+              )}
 
               {(matchedAllFiles.length > 0 ||
                 unmatchedLocalNames.length > 0 ||
@@ -1484,17 +1747,17 @@ export default function Indexer() {
               <div className="space-y-1.5">
                 <input
                   type="range"
-                  min="0.40"
-                  max="0.75"
+                  min="0.65"
+                  max="0.99"
                   step="0.01"
                   value={threshold}
                   onChange={(e) => setThreshold(Number(e.target.value))}
                   className="w-full accent-[#F59E0B] cursor-pointer"
                 />
                 <div className="flex justify-between font-mono text-[11px] text-[#71717A]">
-                  <span>0.40 (Looser)</span>
-                  <span>0.55 (Default)</span>
-                  <span>0.75 (Stricter)</span>
+                  <span>0.65 (Looser)</span>
+                  <span>0.95 (Default)</span>
+                  <span>0.99 (Stricter)</span>
                 </div>
               </div>
 

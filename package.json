@@ -9,7 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@vladmandic/human": "^3.3.6",
+    "@vladmandic/face-api": "^1.7.15",
     "lucide-react": "^1.85.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"

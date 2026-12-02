@@ -310,10 +310,13 @@ export default function PhotoGallery({ matches, totalIndexed, onScanAgain }) {
         {matches.length === 0 ? (
           <div className="max-w-md mx-auto my-12 bg-[#111113] border border-[#27272A] rounded p-6 sm:p-8 text-center">
             <ScanFace className="w-9 h-9 text-[#F59E0B] mx-auto mb-3" />
-            <h2 className="text-lg font-semibold text-[#FAFAFA] mb-2">No matching photos found</h2>
+            <h2 className="text-lg font-semibold text-[#FAFAFA] mb-2">
+              {totalIndexed === 0 ? 'No photos indexed yet' : 'No matching photos found'}
+            </h2>
             <p className="text-sm text-[#A1A1AA] leading-relaxed mb-6">
-              Try facing brighter, even light, removing sunglasses or hats, and holding your camera
-              at eye level before scanning again.
+              {totalIndexed === 0
+                ? 'The photo index (data/meta.json and data/faces.bin) is currently empty. Index your photos in /admin-index and place both files in data/ before scanning.'
+                : 'Try facing brighter, even light, removing sunglasses or hats, and holding your camera at eye level before scanning again.'}
             </p>
             <button
               type="button"

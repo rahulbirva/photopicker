@@ -1,9 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Human } from '@vladmandic/human';
 import { AlertTriangle, Camera, RefreshCw, ScanFace } from 'lucide-react';
-import { getHumanConfig } from '../lib/humanConfig.js';
+import {
+  FACE_EMBEDDING_DIM,
+  averageNormalizedEmbeddings,
+  detectFacesWithDescriptors,
+  loadFaceEngine,
+} from '../lib/faceEngine.js';
 
-const ANTISPOOF_MIN_REAL = 0.35;
+const SCAN_FRAMES = 3;
+const FRAME_DELAY_MS = 140;
 
 export default function FaceScanner({
   indexedPhotos,
@@ -12,7 +17,6 @@ export default function FaceScanner({
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const streamRef = useRef(null);
-  const humanRef = useRef(null);
 
   const [modelStage, setModelStage] = useState('LOADING MODELS');
   const [modelsReady, setModelsReady] = useState(false);
@@ -40,22 +44,17 @@ export default function FaceScanner({
     setCameraReady(false);
   }, []);
 
-  // Load & warm up @vladmandic/human models once on mount
+  // Load & warm up ResNet-34 face recognition models once on mount
   useEffect(() => {
     let active = true;
 
-    async function initHuman() {
+    async function initEngine() {
       try {
-        setModelStage('LOADING MODELS');
-        const human = new Human(getHumanConfig({ enableAntispoof: true }));
-        await human.load();
+        await loadFaceEngine((stage) => {
+          if (active) setModelStage(stage);
+        });
         if (!active) return;
 
-        setModelStage('WARMING UP WEBGL');
-        await human.warmup();
-        if (!active) return;
-
-        humanRef.current = human;
         setModelsReady(true);
         setModelStage('MODELS READY');
       } catch (err) {
@@ -68,7 +67,7 @@ export default function FaceScanner({
       }
     }
 
-    initHuman();
+    initEngine();
 
     return () => {
       active = false;
@@ -161,8 +160,7 @@ export default function FaceScanner({
     }
 
     const videoEl = videoRef.current;
-    const human = humanRef.current;
-    if (!videoEl || !human || videoEl.readyState < 2 || videoEl.videoWidth === 0) {
+    if (!videoEl || videoEl.readyState < 2 || videoEl.videoWidth === 0) {
       setScanError('Camera feed is not ready yet. Wait a moment and try again.');
       return;
     }
@@ -184,40 +182,46 @@ export default function FaceScanner({
       if (!ctx) {
         throw new Error('Could not acquire 2D canvas context');
       }
-      // Draw unmirrored frame for accurate facial landmark geometry
-      ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
 
-      const res = await human.detect(canvas);
-      const faces = Array.isArray(res?.face) ? res.face : [];
+      // Capture multiple frames spaced briefly apart and average their L2-normalized descriptors
+      const collectedDescriptors = [];
+      for (let frameIdx = 0; frameIdx < SCAN_FRAMES; frameIdx++) {
+        // Draw unmirrored frame for accurate facial landmark geometry
+        ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
 
-      if (faces.length === 0) {
+        const faces = await detectFacesWithDescriptors(canvas, {
+          minConfidence: 0.5,
+          maxResults: 5,
+        });
+
+        if (faces.length > 1) {
+          setScanError('Multiple faces detected. Please make sure only you are in the frame.');
+          setScanning(false);
+          return;
+        }
+
+        if (faces.length === 1 && faces[0].descriptor?.length === FACE_EMBEDDING_DIM) {
+          collectedDescriptors.push(faces[0].descriptor);
+        }
+
+        if (frameIdx < SCAN_FRAMES - 1) {
+          await new Promise((resolve) => setTimeout(resolve, FRAME_DELAY_MS));
+        }
+      }
+
+      if (collectedDescriptors.length === 0) {
         setScanError('No face detected. Face the light and center your face in the frame.');
         setScanning(false);
         return;
       }
 
-      if (faces.length > 1) {
-        setScanError('Multiple faces detected. Please make sure only you are in the frame.');
-        setScanning(false);
-        return;
-      }
-
-      const face = faces[0];
-      if (!face.embedding || face.embedding.length === 0) {
+      const embedding = averageNormalizedEmbeddings(collectedDescriptors);
+      if (embedding.length !== FACE_EMBEDDING_DIM) {
         setScanError('Could not extract facial features. Move slightly closer and retry.');
         setScanning(false);
         return;
       }
 
-      if (typeof face.real === 'number' && face.real < ANTISPOOF_MIN_REAL) {
-        setScanError(
-          'Live face verification failed. Please look directly into the camera in even lighting (avoid screens or photos).'
-        );
-        setScanning(false);
-        return;
-      }
-
-      const embedding = Array.from(face.embedding);
       const response = await fetch('/api/match', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
